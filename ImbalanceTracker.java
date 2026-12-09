@@ -15,10 +15,17 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentNavigableMap;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @StudyHeader(
         namespace = "com.imbalancetracker",
@@ -129,19 +136,65 @@ public class ImbalanceTracker extends Study {
 
     private transient CachedSettings cachedSettings;
 
-    // Store completed imbalances by bar index. Thread-safe for figure access.
+    // ------------------------------------------------------------------------------------
+    // Threading model
+    //
+    // Nothing in this study may block MotiveWave's tick-dispatch path (onTick / onBarOpen run
+    // inside the chart's DataLoader.onTick). Anything that can wait on the tick store
+    // (Instrument.forEachTick) runs on SLOW; cheap in-memory work runs on FAST. Both are single
+    // thread, daemon, and time out when idle so nothing leaks if the study is removed.
+    // ------------------------------------------------------------------------------------
+    private static final ExecutorService FAST = newWorker("ImbalanceTracker-fast");
+    private static final ExecutorService SLOW = newWorker("ImbalanceTracker-slow");
+
+    private static ExecutorService newWorker(String name) {
+        return new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), r -> {
+            Thread t = new Thread(r, name);
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    // Timing log (goes to MotiveWave's console output). Only slow / unusual events are logged.
+    private static final DateTimeFormatter LOG_TIME = DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
+    private static final AtomicInteger MISMATCH_LOGS = new AtomicInteger();
+
+    private static void log(String msg) {
+        System.out.println(LocalTime.now().format(LOG_TIME) + " [ImbalanceTracker] " + msg);
+    }
+
+    private static void logSlow(String what, long startNanos, long thresholdMs) {
+        long ms = (System.nanoTime() - startNanos) / 1_000_000L;
+        if (ms >= thresholdMs) log(what + " took " + ms + " ms");
+    }
+
+    // While a line is still "alive" it is touched/ended by the developing bar. This is a cheap, throttled
+    // check (no imbalance detection, no tick-store access). Set to false to only end lines when a bar closes.
+    private static final boolean LIVE_TOUCH_ENABLED = true;
+    private static final long LIVE_TOUCH_INTERVAL_NS = 250_000_000L;
+
+    // Store completed imbalances by bar index (empty list = bar processed, no imbalances).
     private final ConcurrentNavigableMap<Integer, List<ImbalanceLine>> completedImbalances = new ConcurrentSkipListMap<>();
     // Track lines that are still candidates for extension
     private final Set<ImbalanceLine> activeLines = ConcurrentHashMap.newKeySet();
-    // Latest developing bar imbalances
-    private volatile List<ImbalanceLine> currentBarImbalances = Collections.emptyList();
 
+    // Live profile for the developing bar. All fields below are guarded by profileLock.
     private final Object profileLock = new Object();
     private transient VolumeProfile currentProfile;
-    private transient int currentBarIndex = -1;
+    private volatile int currentBarIndex = -1;
+    // true when the current profile has been fed every tick of its bar (study saw the bar open)
+    private boolean currentProfileComplete = false;
+    // true when the NEXT profile created will start from a bar open we observed
+    private boolean nextProfileComplete = false;
+    private double liveLow = Double.POSITIVE_INFINITY;
+    private double liveHigh = Double.NEGATIVE_INFINITY;
+    private long lastLiveTouchNanos = 0;
 
-    private final AtomicBoolean historyLoading = new AtomicBoolean(false);
-    private final AtomicBoolean calculationPending = new AtomicBoolean(false);
+    private final Object extendLock = new Object();
+    private final AtomicBoolean historyRunning = new AtomicBoolean(false);
+    private final AtomicBoolean historyDirty = new AtomicBoolean(false);
+    // Bumped whenever state is cleared / settings change so in-flight background work can discard its results.
+    private volatile int stateEpoch = 0;
 
     // Session tracking for reset on new trading day
     private volatile long currentSessionStart = -1;
@@ -232,12 +285,21 @@ public class ImbalanceTracker extends Study {
         // Rebuild cache immediately when settings change
         cachedSettings = new CachedSettings(getSettings(), ctx.getDefaults());
         // Row grouping/ratio/etc. change every result, so discard stale imbalances; history is recalculated.
+        resetState();
+    }
+
+    /** Discards all calculated state. In-flight background work notices the epoch change and drops its results. */
+    private void resetState() {
+        stateEpoch++;
         completedImbalances.clear();
         activeLines.clear();
-        currentBarImbalances = Collections.emptyList();
         synchronized (profileLock) {
             currentProfile = null;
             currentBarIndex = -1;
+            currentProfileComplete = false;
+            nextProfileComplete = false;
+            liveLow = Double.POSITIVE_INFINITY;
+            liveHigh = Double.NEGATIVE_INFINITY;
         }
     }
 
@@ -246,62 +308,27 @@ public class ImbalanceTracker extends Study {
         var series = ctx.getDataSeries();
         if (series == null || series.size() == 0) return;
 
-        if (historyLoading.compareAndSet(false, true)) {
-            Util.schedule(() -> {
-                try {
-                    calculateHistory(ctx);
-                } finally {
-                    historyLoading.set(false);
-                }
-            });
-        }
-
+        requestHistory(ctx);
         super.calculateValues(ctx);
     }
 
     @Override
     public void onBarOpen(DataContext ctx) {
+        // Runs inside the chart's tick dispatch: must stay cheap and must never touch the tick store.
+        long t0 = System.nanoTime();
         checkSessionReset(ctx);
-        checkRollover(ctx);
+        var series = ctx.getDataSeries();
+        if (series != null && series.size() > 0) {
+            handleBarTransition(ctx, series.size() - 1);
+        }
         super.onBarOpen(ctx);
+        logSlow("onBarOpen on dispatch thread", t0, 20);
     }
 
     @Override
     protected void calculate(int index, DataContext ctx) {
-        var series = ctx.getDataSeries();
-        if (series == null) return;
-
-        // Only run for the live bar. History is handled by calculateHistory.
-        if (index < series.size() - 1) return;
-
-        if (calculationPending.compareAndSet(false, true)) {
-            Util.schedule(() -> {
-                try {
-                    VolumeProfile cProfile = null;
-                    int cIdx = -1;
-                    synchronized (profileLock) {
-                        if (currentBarIndex == series.size() - 1) {
-                            cProfile = currentProfile;
-                            cIdx = currentBarIndex;
-                        }
-                    }
-
-                    if (cProfile != null && cIdx != -1) {
-                        currentBarImbalances = detectImbalances(cIdx, cProfile);
-                    } else {
-                        currentBarImbalances = Collections.emptyList();
-                    }
-
-                    extendLines(ctx);
-                    updateFigures();
-
-                    // Trigger a redraw to display the current bar's imbalances
-                    notifyRedraw();
-                } finally {
-                    calculationPending.set(false);
-                }
-            });
-        }
+        // Imbalances are only shown once a bar has closed, so there is no per-update work here.
+        // Closed bars are handled in handleBarTransition()/finishBar(); history in calculateHistory().
     }
 
     /**
@@ -322,19 +349,43 @@ public class ImbalanceTracker extends Study {
             // New session started, clear all imbalance data
             completedImbalances.clear();
             activeLines.clear();
-            currentBarImbalances = Collections.emptyList();
             currentSessionStart = sessionStart;
         }
     }
 
+    // ------------------------------------------------------------------------------------
+    // History (bars that closed before the study started / were backfilled)
+    // ------------------------------------------------------------------------------------
+
+    /** Requests a history pass. Requests that arrive while a pass is running are coalesced into one re-run. */
+    private void requestHistory(DataContext ctx) {
+        historyDirty.set(true);
+        if (!historyRunning.compareAndSet(false, true)) return;
+        SLOW.execute(() -> {
+            try {
+                while (historyDirty.getAndSet(false)) {
+                    long t0 = System.nanoTime();
+                    calculateHistory(ctx);
+                    logSlow("history pass", t0, 100);
+                }
+            } catch (Throwable t) {
+                log("history pass failed: " + t);
+            } finally {
+                historyRunning.set(false);
+                if (historyDirty.get()) requestHistory(ctx);
+            }
+        });
+    }
+
     private void calculateHistory(DataContext ctx) {
+        if (cachedSettings == null) return;
+        final int epoch = stateEpoch;
         var series = ctx.getDataSeries();
         int size = series.size();
 
         // Check if session changed and reset is enabled
         checkSessionReset(ctx);
 
-        // Use cached settings for performance
         int maxBars = cachedSettings.maxBars;
         int minIdx = Math.max(0, size - maxBars);
 
@@ -346,7 +397,7 @@ public class ImbalanceTracker extends Study {
             old.clear();
         }
 
-        // We only calculate up to lastCompletedBar.
+        // We only calculate up to lastCompletedBar. The developing bar is never shown.
         int lastCompletedBar = size - 2;
         List<Integer> barsToCalculate = new ArrayList<>();
 
@@ -377,55 +428,159 @@ public class ImbalanceTracker extends Study {
             }
         }
 
-        if (!newlyCalculated.isEmpty()) {
-            for (var entry : newlyCalculated.entrySet()) {
-                List<ImbalanceLine> lines = entry.getValue();
-                completedImbalances.put(entry.getKey(), lines);
+        if (epoch != stateEpoch) return; // state was reset while we were scanning: results are stale
+
+        for (var entry : newlyCalculated.entrySet()) {
+            List<ImbalanceLine> lines = entry.getValue();
+            // putIfAbsent: the live path may have finished the same bar while we were scanning
+            if (completedImbalances.putIfAbsent(entry.getKey(), lines) == null) {
                 activeLines.addAll(lines);
             }
         }
 
         extendLines(ctx);
         updateFigures();
-
-        // Trigger a redraw to display the updated lines immediately
         notifyRedraw();
     }
 
-    private void checkRollover(DataContext ctx) {
-        var series = ctx.getDataSeries();
-        int newIdx = series.size() - 1;
+    // ------------------------------------------------------------------------------------
+    // Live path: bar transitions
+    // ------------------------------------------------------------------------------------
+
+    /**
+     * Called (from onBarOpen and from onTick, whichever sees the new bar first) when the index of the developing bar
+     * changes. Hands the finished bar's already-built live profile to a background worker. This does NO tick-store
+     * access and holds profileLock only long enough to swap a few fields.
+     */
+    private void handleBarTransition(DataContext ctx, int barIndex) {
+        VolumeProfile finished = null;
+        int finishedIdx = -1;
+        boolean complete = false;
+
         synchronized (profileLock) {
-            if (currentBarIndex != -1 && currentBarIndex < newIdx) {
-                int finishedIdx = currentBarIndex;
-                // Rebuild profile from stored ticks for consistency with backfill path
-                var instr = ctx.getInstrument();
-                var barSize = series.getBarSize();
-                boolean rth = resolveRTH(ctx);
-                long start = Util.getStartOfBar(series.getStartTime(finishedIdx), series.getEndTime(finishedIdx), instr, barSize, rth);
-                long end = Util.getEndOfBar(series.getStartTime(finishedIdx), series.getEndTime(finishedIdx), instr, barSize, rth);
-                var profile = new VolumeProfile(start, end, instr, ticksPerRow());
-                instr.forEachTick(start, end, rth, profile::onTick);
-                currentProfile = null;
-                currentBarIndex = newIdx;
-                Util.schedule(() -> processCompletedBar(finishedIdx, profile));
+            if (currentBarIndex == barIndex) return;
+            if (currentBarIndex != -1 && currentBarIndex < barIndex) {
+                finishedIdx = currentBarIndex;
+                finished = currentProfile;
+                complete = currentProfileComplete && finished != null;
+                // we watched the previous bar roll over, so the next profile will see its bar from the open
+                nextProfileComplete = true;
+            } else {
+                // first bar after load / clear, or the series moved backwards: we cannot vouch for completeness
+                nextProfileComplete = false;
+            }
+            currentProfile = null;
+            currentProfileComplete = false;
+            currentBarIndex = barIndex;
+            liveLow = Double.POSITIVE_INFINITY;
+            liveHigh = Double.NEGATIVE_INFINITY;
+        }
+
+        if (finishedIdx != -1) {
+            final int idx = finishedIdx;
+            final VolumeProfile vp = finished;
+            final boolean ok = complete;
+            final int epoch = stateEpoch;
+            FAST.execute(() -> finishBar(ctx, idx, vp, ok, epoch));
+            if (barIndex - finishedIdx > 1) {
+                // bars were skipped (e.g. data gap): let the history pass fill them in
+                requestHistory(ctx);
             }
         }
     }
 
-    private void processCompletedBar(int barIndex, VolumeProfile vp) {
-        if (vp == null) return;
-        if (completedImbalances.containsKey(barIndex)) return;
+    /** Runs on FAST. Uses the live profile if it is provably complete, otherwise schedules a rebuild on SLOW. */
+    private void finishBar(DataContext ctx, int idx, VolumeProfile vp, boolean complete, int epoch) {
+        try {
+            if (cachedSettings == null || epoch != stateEpoch) return;
+            if (completedImbalances.containsKey(idx)) return;
+            long t0 = System.nanoTime();
 
-        List<ImbalanceLine> lines = detectImbalances(barIndex, vp);
-        if (!lines.isEmpty()) {
-            completedImbalances.put(barIndex, lines);
+            String reject = null;
+            if (!complete) {
+                reject = "live profile incomplete (study started mid-bar)";
+            } else {
+                var series = ctx.getDataSeries();
+                if (series == null || idx >= series.size()) {
+                    reject = "bar index no longer valid";
+                } else {
+                    double profileVol = vp.getTotalVolume();
+                    double barVol = series.getVolume(idx);
+                    if (Math.abs(profileVol - barVol) > 0.5) {
+                        reject = "volume mismatch live=" + profileVol + " bar=" + barVol;
+                    }
+                }
+            }
+
+            if (reject == null) {
+                storeAndExtend(ctx, idx, detectImbalances(idx, vp), epoch);
+                logSlow("finishBar(" + idx + ")", t0, 50);
+            } else {
+                int n = MISMATCH_LOGS.incrementAndGet();
+                if (n <= 10 || n % 50 == 0) log("bar " + idx + ": " + reject + " -> rebuilding from tick store (#" + n + ")");
+                SLOW.execute(() -> rebuildAndFinish(ctx, idx, epoch));
+            }
+        } catch (Throwable t) {
+            log("finishBar(" + idx + ") failed: " + t);
+        }
+    }
+
+    /** Runs on SLOW. Fallback: rebuild one bar from stored ticks (the only path that waits on the tick store). */
+    private void rebuildAndFinish(DataContext ctx, int idx, int epoch) {
+        try {
+            if (cachedSettings == null || epoch != stateEpoch) return;
+            if (completedImbalances.containsKey(idx)) return;
+            var series = ctx.getDataSeries();
+            if (series == null || idx < 0 || idx >= series.size()) return;
+
+            long t0 = System.nanoTime();
+            var instr = ctx.getInstrument();
+            var barSize = series.getBarSize();
+            boolean rth = resolveRTH(ctx);
+            long start = Util.getStartOfBar(series.getStartTime(idx), series.getEndTime(idx), instr, barSize, rth);
+            long end = Util.getEndOfBar(series.getStartTime(idx), series.getEndTime(idx), instr, barSize, rth);
+            var profile = new VolumeProfile(start, end, instr, ticksPerRow());
+            instr.forEachTick(start, end, rth, profile::onTick);
+            logSlow("rebuild of bar " + idx + " from tick store", t0, 100);
+
+            if (epoch != stateEpoch) return;
+            storeAndExtend(ctx, idx, detectImbalances(idx, profile), epoch);
+        } catch (Throwable t) {
+            log("rebuildAndFinish(" + idx + ") failed: " + t);
+        }
+    }
+
+    private void storeAndExtend(DataContext ctx, int idx, List<ImbalanceLine> lines, int epoch) {
+        if (epoch != stateEpoch) return;
+        // Empty lists are stored on purpose: "processed, nothing found" must not look like "not calculated yet".
+        if (completedImbalances.putIfAbsent(idx, lines) == null) {
             activeLines.addAll(lines);
         }
+        extendLines(ctx);
         updateFigures();
-
-        // Trigger a redraw to display the completed bar's imbalances
         notifyRedraw();
+    }
+
+    /**
+     * Throttled check that ends lines touched by the developing bar. Only lines that are already extended up to the
+     * previous closed bar are considered, so this can never skip a closed bar's own touch check.
+     */
+    private void applyLiveTouch(int liveIdx, double low, double high) {
+        var cs = cachedSettings;
+        if (cs == null || !cs.tillTouch) return;
+        boolean changed = false;
+        for (ImbalanceLine line : activeLines) {
+            if (line.finished) continue;
+            if (line.startBarIndex >= liveIdx) continue;
+            if (line.endBarIndex < liveIdx - 1) continue;
+            if (cs.maxLengthEnabled && liveIdx > line.startBarIndex + cs.maxLength) continue;
+            if (line.price >= low && line.price <= high) {
+                line.endBarIndex = liveIdx;
+                line.finished = true;
+                changed = true;
+            }
+        }
+        if (changed) notifyRedraw();
     }
 
     private void updateFigures() {
@@ -461,13 +616,19 @@ public class ImbalanceTracker extends Study {
         long startTime = series.getStartTime(startIdx);
         long endTime = series.getEndTime(endIdx);
 
+        long t0 = System.nanoTime();
         var calc = new BulkProfileCalculator(startIdx, endIdx, ctx, results);
         try {
             ctx.getInstrument().forEachTick(startTime, endTime, resolveRTH(ctx), calc);
             calc.finish();
+            // The scan covered the whole time range, so any bar without ticks simply has no imbalances.
+            for (int i = startIdx; i <= endIdx; i++) {
+                results.putIfAbsent(i, Collections.emptyList());
+            }
         } catch (Throwable t) {
-            // Log or ignore
+            log("bulk profile scan failed for bars " + startIdx + "-" + endIdx + ": " + t);
         }
+        logSlow("tick scan for bars " + startIdx + "-" + endIdx, t0, 100);
     }
 
     private class BulkProfileCalculator implements TickOperation {
@@ -525,16 +686,18 @@ public class ImbalanceTracker extends Study {
         List<VolumeRow> rows = vp.getRows();
         if (rows == null || rows.size() < 2) return Collections.emptyList();
 
-        // Use cached settings for performance
-        double ratio = cachedSettings.ratio;
-        boolean minVolEnabled = cachedSettings.minVolumeEnabled;
-        double minVol = minVolEnabled ? cachedSettings.minVolume : 0;
-        boolean minDeltaEnabled = cachedSettings.minDeltaEnabled;
-        double minDelta = minDeltaEnabled ? cachedSettings.minDelta : 0;
-        boolean ignoreZero = cachedSettings.ignoreZero;
-        int minStack = cachedSettings.minStack;
-        boolean fuzzy = cachedSettings.fuzzyEnable;
-        int maxSearch = cachedSettings.maxSearchLevel;
+        // Snapshot of the cached settings (may be cleared concurrently by clearState())
+        CachedSettings cs = cachedSettings;
+        if (cs == null) return Collections.emptyList();
+        double ratio = cs.ratio;
+        boolean minVolEnabled = cs.minVolumeEnabled;
+        double minVol = minVolEnabled ? cs.minVolume : 0;
+        boolean minDeltaEnabled = cs.minDeltaEnabled;
+        double minDelta = minDeltaEnabled ? cs.minDelta : 0;
+        boolean ignoreZero = cs.ignoreZero;
+        int minStack = cs.minStack;
+        boolean fuzzy = cs.fuzzyEnable;
+        int maxSearch = cs.maxSearchLevel;
 
         boolean[] bull = new boolean[rows.size()];
         boolean[] bear = new boolean[rows.size()];
@@ -638,84 +801,98 @@ public class ImbalanceTracker extends Study {
         }
     }
 
-    private boolean isSameSession(DataSeries series, Instrument instr, boolean rth, int barIndex1, int barIndex2) {
-        return instr.getStartOfDay(series.getStartTime(barIndex1), rth) ==
-               instr.getStartOfDay(series.getStartTime(barIndex2), rth);
+    /** Start of the trading session containing the given bar, memoised per call (getStartOfDay is not free). */
+    private long sessionOf(DataSeries series, Instrument instr, boolean rth, int barIndex, Map<Integer, Long> cache) {
+        Long cached = cache.get(barIndex);
+        if (cached != null) return cached;
+        long value = instr.getStartOfDay(series.getStartTime(barIndex), rth);
+        cache.put(barIndex, value);
+        return value;
     }
 
     private void extendLines(DataContext ctx) {
         if (activeLines.isEmpty()) return;
+        var cs = cachedSettings;
+        if (cs == null) return;
 
-        var series = ctx.getDataSeries();
-        int size = series.size();
-        // Use cached settings for performance
-        int maxLength = cachedSettings.maxLength;
-        boolean maxLengthEnabled = cachedSettings.maxLengthEnabled;
-        boolean tillTouch = cachedSettings.tillTouch;
-        boolean resetOnSession = cachedSettings.resetOnSession;
+        synchronized (extendLock) {
+            var series = ctx.getDataSeries();
+            int size = series.size();
+            int maxLength = cs.maxLength;
+            boolean maxLengthEnabled = cs.maxLengthEnabled;
+            boolean tillTouch = cs.tillTouch;
+            boolean resetOnSession = cs.resetOnSession;
 
-        // Session boundary detection setup
-        var instr = ctx.getInstrument();
-        boolean rth = resolveRTH(ctx);
+            var instr = ctx.getInstrument();
+            boolean rth = resolveRTH(ctx);
+            Map<Integer, Long> sessionCache = new HashMap<>();
 
-        // We iterate only active lines
-        var it = activeLines.iterator();
-        while (it.hasNext()) {
-            ImbalanceLine line = it.next();
-            if (line.finished) {
-                it.remove();
-                continue;
-            }
+            // We iterate only active lines
+            var it = activeLines.iterator();
+            while (it.hasNext()) {
+                ImbalanceLine line = it.next();
+                if (line.finished) {
+                    it.remove();
+                    continue;
+                }
 
-            // "line.endBarIndex" is the last processed bar. We check from next one.
-            int startCheck = Math.max(line.startBarIndex + 1, line.endBarIndex);
+                // "line.endBarIndex" is the last processed bar. We check from next one.
+                int startCheck = Math.max(line.startBarIndex + 1, line.endBarIndex);
 
-            // Limit the check range
-            int effectiveMax = (maxLengthEnabled) ? (line.startBarIndex + maxLength) : (size - 1);
-            int endCheck = Math.min(size - 1, effectiveMax);
+                // Limit the check range
+                int effectiveMax = (maxLengthEnabled) ? (line.startBarIndex + maxLength) : (size - 1);
+                int endCheck = Math.min(size - 1, effectiveMax);
 
-            if (startCheck > endCheck) {
-                // Should not happen unless max length reached in past
-                if (maxLengthEnabled && line.endBarIndex >= line.startBarIndex + maxLength) {
+                if (startCheck > endCheck) {
+                    // Should not happen unless max length reached in past
+                    if (maxLengthEnabled && line.endBarIndex >= line.startBarIndex + maxLength) {
+                        line.finished = true;
+                        it.remove();
+                    }
+                    continue;
+                }
+
+                if (resetOnSession && line.sessionStart == Long.MIN_VALUE) {
+                    line.sessionStart = sessionOf(series, instr, rth, line.startBarIndex, sessionCache);
+                }
+
+                for (int j = startCheck; j <= endCheck; j++) {
+                    // Session boundary check (line's own session is computed once and cached on the line)
+                    if (resetOnSession && sessionOf(series, instr, rth, j, sessionCache) != line.sessionStart) {
+                        line.finished = true;
+                        break;
+                    }
+                    line.endBarIndex = j;
+                    // Price touch check (only when tillTouch enabled)
+                    if (tillTouch && line.price >= series.getLow(j) && line.price <= series.getHigh(j)) {
+                        line.finished = true;
+                        break;
+                    }
+                }
+
+                if (line.finished || (maxLengthEnabled && line.endBarIndex >= line.startBarIndex + maxLength)) {
                     line.finished = true;
                     it.remove();
                 }
-                continue;
-            }
-
-            for (int j = startCheck; j <= endCheck; j++) {
-                // Session boundary check
-                if (resetOnSession && !isSameSession(series, instr, rth, line.startBarIndex, j)) {
-                    line.finished = true;
-                    break;
-                }
-                line.endBarIndex = j;
-                // Price touch check (only when tillTouch enabled)
-                if (tillTouch && line.price >= series.getLow(j) && line.price <= series.getHigh(j)) {
-                    line.finished = true;
-                    break;
-                }
-            }
-
-            if (line.finished || (maxLengthEnabled && line.endBarIndex >= line.startBarIndex + maxLength)) {
-                line.finished = true;
-                it.remove();
             }
         }
     }
 
     @Override
     public void onTick(DataContext ctx, Tick tick) {
+        // Runs inside the chart's tick dispatch. Keep it to in-memory work under a very short lock.
         var series = ctx.getDataSeries();
         if (series == null) return;
         int barIndex = Math.max(0, series.size() - 1);
 
+        if (barIndex != currentBarIndex) {
+            handleBarTransition(ctx, barIndex);
+        }
+
+        boolean runTouch = false;
+        double lo = 0, hi = 0;
         synchronized (profileLock) {
-            // Lazy-create profile for new bar (rollover processing is handled by onBarOpen)
-            if (currentBarIndex != barIndex) {
-                currentProfile = null;
-                currentBarIndex = barIndex;
-            }
+            if (currentBarIndex != barIndex) return; // lost a race with another transition; next tick will fix it
             if (currentProfile == null) {
                 var instr = ctx.getInstrument();
                 var barSize = series.getBarSize();
@@ -723,8 +900,31 @@ public class ImbalanceTracker extends Study {
                 long start = Util.getStartOfBar(series.getStartTime(barIndex), series.getEndTime(barIndex), instr, barSize, rth);
                 long end = Util.getEndOfBar(series.getStartTime(barIndex), series.getEndTime(barIndex), instr, barSize, rth);
                 currentProfile = new VolumeProfile(start, end, instr, ticksPerRow());
+                currentProfileComplete = nextProfileComplete;
+                nextProfileComplete = false;
             }
             currentProfile.onTick(tick);
+
+            double price = tick.getPrice();
+            if (price < liveLow) liveLow = price;
+            if (price > liveHigh) liveHigh = price;
+
+            if (LIVE_TOUCH_ENABLED && !activeLines.isEmpty()) {
+                long now = System.nanoTime();
+                if (now - lastLiveTouchNanos >= LIVE_TOUCH_INTERVAL_NS) {
+                    lastLiveTouchNanos = now;
+                    runTouch = true;
+                    lo = liveLow;
+                    hi = liveHigh;
+                }
+            }
+        }
+
+        if (runTouch) {
+            final int idx = barIndex;
+            final double low = lo;
+            final double high = hi;
+            FAST.execute(() -> applyLiveTouch(idx, low, high));
         }
     }
 
@@ -732,16 +932,9 @@ public class ImbalanceTracker extends Study {
     public void clearState() {
         super.clearState();
         clearFigures();
-        completedImbalances.clear();
-        activeLines.clear();
-        currentBarImbalances = Collections.emptyList();
+        resetState();
         currentSessionStart = -1;
-
-        synchronized (profileLock) {
-            currentProfile = null;
-            currentBarIndex = -1;
-        }
-        historyLoading.set(false);
+        lastLiveTouchNanos = 0;
 
         // Clear cached settings to force rebuild on next precalculate()
         cachedSettings = null;
@@ -754,6 +947,8 @@ public class ImbalanceTracker extends Study {
 
         volatile int endBarIndex;
         volatile boolean finished = false;
+        // Start of the session this line was created in (computed lazily, once)
+        volatile long sessionStart = Long.MIN_VALUE;
 
         ImbalanceLine(double price, int startBarIndex, boolean bullish) {
             this.price = price;
@@ -844,12 +1039,6 @@ public class ImbalanceTracker extends Study {
             for (List<ImbalanceLine> lines : subMap.values()) {
                 precomputeLines(ctx, series, lines, bullColor, bearColor, dynamic,
                                tickSize, visibleStart, visibleEnd, lineAlign, lineOffset);
-            }
-
-            // Pre-compute current bar lines
-            if (series.size() - 1 >= startIdx && series.size() - 1 <= endIdx) {
-                precomputeLines(ctx, series, currentBarImbalances, bullColor, bearColor,
-                               dynamic, tickSize, visibleStart, visibleEnd, lineAlign, lineOffset);
             }
 
             // Update bounds (not critical for lines, but good practice)
