@@ -22,8 +22,8 @@ Ratio and Min Stack count **grouped rows**, not ticks. Stack of 3 at 4 ticks per
 
 | Setting | Meaning |
 |---|---|
-| Session | Regular, Extended or Chart session data |
-| Reset on New Session | Clear lines and stop extending at a new session |
+| Session | Regular, Extended or Chart session data. With Regular (or Chart on a regular-hours chart), overnight ticks and bars are ignored: they neither create nor end lines |
+| Reset on New Session | Remove earlier sessions' lines and stop extending at a new session, without rescanning them. In Regular mode this happens at the regular open; earlier sessions are also not shown when the study is loaded mid-session |
 | Ticks per Row | Ticks grouped into one row (default 4) |
 | Imbalance Ratio % | Threshold, 300 = 3:1 (default 300) |
 | Min Stack Levels | Consecutive imbalanced rows required (default 3) |

@@ -291,6 +291,7 @@ public class ImbalanceTracker extends Study {
     /** Discards all calculated state. In-flight background work notices the epoch change and drops its results. */
     private void resetState() {
         stateEpoch++;
+        currentSessionStart = -1;
         completedImbalances.clear();
         activeLines.clear();
         synchronized (profileLock) {
@@ -339,18 +340,35 @@ public class ImbalanceTracker extends Study {
         if (cachedSettings == null || !cachedSettings.resetOnSession) return;
 
         var instr = ctx.getInstrument();
+        var series = ctx.getDataSeries();
         boolean rth = resolveRTH(ctx);
-        long sessionStart = instr.getStartOfDay(ctx.getCurrentTime(), rth);
+        long now = ctx.getCurrentTime();
+        // RTH: don't roll the session over until regular hours actually begin
+        if (series == null || isExcluded(instr, now, rth)) return;
 
-        if (currentSessionStart == -1) {
-            // First run, just record the session
-            currentSessionStart = sessionStart;
-        } else if (sessionStart != currentSessionStart) {
-            // New session started, clear all imbalance data
-            completedImbalances.clear();
-            activeLines.clear();
-            currentSessionStart = sessionStart;
+        long sessionStart = instr.getStartOfDay(now, rth);
+        if (sessionStart == currentSessionStart) return;
+        currentSessionStart = sessionStart;
+
+        // Remove only the earlier sessions' bars. History skips them too, so nothing is rescanned.
+        var it = completedImbalances.entrySet().iterator();
+        while (it.hasNext()) {
+            var e = it.next();
+            int idx = e.getKey();
+            if (idx < series.size() && series.getEndTime(idx) > sessionStart) break;
+            e.getValue().forEach(activeLines::remove);
+            it.remove();
         }
+    }
+
+    /** True when the session setting is RTH and this time falls outside regular hours. */
+    private boolean isExcluded(Instrument instr, long time, boolean rth) {
+        return rth && !instr.isInsideTradingHours(time, true);
+    }
+
+    private boolean isBarExcluded(DataSeries series, Instrument instr, int idx, boolean rth) {
+        return isExcluded(instr, series.getStartTime(idx), rth)
+                && isExcluded(instr, series.getEndTime(idx) - 1, rth);
     }
 
     // ------------------------------------------------------------------------------------
@@ -402,6 +420,8 @@ public class ImbalanceTracker extends Study {
         List<Integer> barsToCalculate = new ArrayList<>();
 
         for (int i = minIdx; i <= lastCompletedBar; i++) {
+            if (cachedSettings.resetOnSession && series.getEndTime(i) <= currentSessionStart) continue;
+            if (isBarExcluded(series, ctx.getInstrument(), i, resolveRTH(ctx))) continue;
             if (!completedImbalances.containsKey(i)) {
                 barsToCalculate.add(i);
             }
@@ -495,6 +515,9 @@ public class ImbalanceTracker extends Study {
             if (cachedSettings == null || epoch != stateEpoch) return;
             if (completedImbalances.containsKey(idx)) return;
             long t0 = System.nanoTime();
+
+            var bars = ctx.getDataSeries();
+            if (bars != null && idx < bars.size() && isBarExcluded(bars, ctx.getInstrument(), idx, resolveRTH(ctx))) return;
 
             String reject = null;
             if (!complete) {
@@ -863,6 +886,7 @@ public class ImbalanceTracker extends Study {
                         break;
                     }
                     line.endBarIndex = j;
+                    if (isBarExcluded(series, instr, j, rth)) continue;
                     // Price touch check (only when tillTouch enabled)
                     if (tillTouch && line.price >= series.getLow(j) && line.price <= series.getHigh(j)) {
                         line.finished = true;
@@ -888,6 +912,9 @@ public class ImbalanceTracker extends Study {
         if (barIndex != currentBarIndex) {
             handleBarTransition(ctx, barIndex);
         }
+
+        // RTH setting: overnight ticks neither build profiles nor touch lines
+        if (isExcluded(ctx.getInstrument(), tick.getTime(), resolveRTH(ctx))) return;
 
         boolean runTouch = false;
         double lo = 0, hi = 0;
